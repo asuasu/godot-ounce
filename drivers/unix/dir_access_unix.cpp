@@ -414,6 +414,14 @@ Error DirAccessUnix::rename(String p_path, String p_new_path) {
 	}
 
 	int res = ::rename(p_path.utf8().get_data(), p_new_path.utf8().get_data());
+#ifdef SWITCH2_ENABLED
+	if (res != 0) {
+		struct stat destination_status = {};
+		if (stat(p_new_path.utf8().get_data(), &destination_status) == 0 && remove(p_new_path) == OK) {
+			res = ::rename(p_path.utf8().get_data(), p_new_path.utf8().get_data());
+		}
+	}
+#endif
 	if (res != 0 && errno == EXDEV) { // Cross-device move, use copy and remove.
 		Error err = OK;
 		err = copy(p_path, p_new_path);

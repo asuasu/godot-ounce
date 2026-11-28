@@ -101,6 +101,7 @@ static const char *platform_name_map[][2] = {
 	{ "NetBSD", "linuxbsd" },
 	{ "BSD", "linuxbsd" },
 	{ "Android", "android" },
+	{ "Switch2", "switch2" },
 	{ "iOS", "ios" },
 	{ "Web", "web" },
 	{ nullptr, nullptr }

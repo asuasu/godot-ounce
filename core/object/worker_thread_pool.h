@@ -68,6 +68,13 @@ private:
 		SafeFlag completed;
 		SafeNumeric<uint32_t> finished;
 		uint32_t tasks_used = 0;
+#ifdef SWITCH2_ENABLED
+		// The work function, so a waiting thread can run the group's elements itself.
+		Callable callable;
+		void (*native_group_func)(void *, uint32_t) = nullptr;
+		void *native_func_userdata = nullptr;
+		BaseTemplateUserdata *template_userdata = nullptr;
+#endif
 	};
 
 	struct Task {
@@ -217,6 +224,10 @@ private:
 	};
 
 	void _wait_collaboratively(ThreadData *p_caller_pool_thread, Task *p_task);
+#ifdef SWITCH2_ENABLED
+	void _run_group_elements(Group *p_group);
+	bool _run_queued_task_inline(Task *p_task);
+#endif
 
 	void _switch_runlevel(Runlevel p_runlevel);
 	bool _handle_runlevel(ThreadData *p_thread_data, MutexLock<BinaryMutex> &p_lock);

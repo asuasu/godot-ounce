@@ -445,6 +445,18 @@ Error WorkerThreadPool::wait_for_task_completion(TaskID p_task_id) {
 		return ERR_BUSY;
 	}
 
+#ifdef SWITCH2_ENABLED
+	if (!caller_pool_thread && _run_queued_task_inline(task)) {
+		// task_mutex is held again here and the task is complete.
+		if (task->waiting_pool == 0 && task->waiting_user == 0) {
+			tasks.erase(p_task_id);
+			task_allocator.free(task);
+		}
+		task_mutex.unlock();
+		return OK;
+	}
+#endif
+
 	if (caller_pool_thread) {
 		task->waiting_pool++;
 	} else {
@@ -474,6 +486,68 @@ Error WorkerThreadPool::wait_for_task_completion(TaskID p_task_id) {
 	task_mutex.unlock();
 	return OK;
 }
+
+#ifdef SWITCH2_ENABLED
+void WorkerThreadPool::_run_group_elements(Group *p_group) {
+	// Same element loop and completion as _process_task's group branch.
+	while (true) {
+		uint32_t work_index = p_group->index.postincrement();
+		if (work_index >= p_group->max) {
+			break;
+		}
+		if (p_group->native_group_func) {
+			p_group->native_group_func(p_group->native_func_userdata, work_index);
+		} else if (p_group->template_userdata) {
+			p_group->template_userdata->callback_indexed(work_index);
+		} else {
+			p_group->callable.call(work_index);
+		}
+		uint32_t completed_amount = p_group->completed_index.increment();
+		if (completed_amount == p_group->max) {
+			if (p_group->template_userdata) {
+				memdelete(p_group->template_userdata);
+			}
+			p_group->done_semaphore.post();
+			p_group->completed.set_to(true);
+		}
+	}
+}
+
+// Called with task_mutex held. Runs a high-priority task that no pool thread has
+// started on the waiting thread, and returns with task_mutex held again.
+bool WorkerThreadPool::_run_queued_task_inline(Task *p_task) {
+	if (p_task->group || p_task->low_priority || p_task->pool_thread_index != -1 || !p_task->task_elem.in_list()) {
+		return false;
+	}
+	// Leaving the queue marks it as taken; pool_thread_index stays -1 because no pool
+	// thread runs it (notify_yield_over indexes threads by it).
+	task_queue.remove(&p_task->task_elem);
+	task_mutex.unlock();
+
+	if (p_task->native_func) {
+		p_task->native_func(p_task->native_func_userdata);
+	} else if (p_task->template_userdata) {
+		p_task->template_userdata->callback();
+		memdelete(p_task->template_userdata);
+		p_task->template_userdata = nullptr;
+	} else {
+		p_task->callable.call();
+	}
+
+	task_mutex.lock();
+	p_task->completed = true;
+	if (p_task->waiting_user) {
+		p_task->done_semaphore.post(p_task->waiting_user);
+	}
+	for (uint32_t i = 0; i < threads.size(); i++) {
+		if (threads[i].awaited_task == p_task) {
+			threads[i].cond_var.notify_one();
+			threads[i].signaled = true;
+		}
+	}
+	return true;
+}
+#endif
 
 void WorkerThreadPool::_lock_unlockable_mutexes() {
 #ifdef THREADS_ENABLED
@@ -688,6 +762,12 @@ WorkerThreadPool::GroupID WorkerThreadPool::_add_group_task(const Callable &p_ca
 
 	} else {
 		group->tasks_used = p_tasks;
+#ifdef SWITCH2_ENABLED
+		group->callable = p_callable;
+		group->native_group_func = p_func;
+		group->native_func_userdata = p_userdata;
+		group->template_userdata = p_template_userdata;
+#endif
 		tasks_posted = (Task **)alloca(sizeof(Task *) * p_tasks);
 		for (int i = 0; i < p_tasks; i++) {
 			Task *task = task_allocator.alloc();
@@ -749,6 +829,11 @@ void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
 		if (this == singleton) {
 			_unlock_unlockable_mutexes();
 		}
+#ifdef SWITCH2_ENABLED
+		// Switch 2 runs a single pool thread. If it is blocked (for example waiting for
+		// a resource this thread is loading), only blocking here would never finish.
+		_run_group_elements(group);
+#endif
 		group->done_semaphore.wait();
 		if (this == singleton) {
 			_lock_unlockable_mutexes();

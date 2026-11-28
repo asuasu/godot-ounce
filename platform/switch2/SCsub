@@ -1,0 +1,37 @@
+import os
+import version
+
+Import("env")
+
+files = [
+    "godot_switch.cpp",
+    "os_switch.cpp",
+    "display_server_switch2.cpp",
+    "rendering_context_driver_vulkan_switch2.cpp",
+    "joypad_switch.cpp",
+    "prctl_compat.cpp",
+    "platform_compat.cpp",
+    "platform_thread.cpp",
+    "loading_screen.cpp",
+    "logging_config.cpp",
+    "fault_entry.s",
+    "fault_raw.cpp",
+    "static_extensions.cpp",
+    "fmod_compat.cpp",
+    "#drivers/audren/audio_driver_audren.cpp",
+]
+
+program = env.add_program("#bin/godot-switch2", files)
+version_string = "{}.{}.{}-{}".format(version.major, version.minor, version.patch, version.status)
+icon = os.path.join(os.environ.get("STS2_ROOT", "/work"), "assets", "sts2-icon.jpg")
+nacp = env.Command(
+    "#bin/godot-switch2.nacp",
+    None,
+    "nacptool --create 'STS2' 'Mega Crit' " + version_string + " $TARGET",
+)
+nro = env.Command(
+    "#bin/godot-switch2_" + env["target"] + ".nro",
+    program,
+    "elf2nro $SOURCE $TARGET --icon=" + icon + " --nacp=bin/godot-switch2.nacp",
+)
+env.Depends(nro, [nacp, icon])

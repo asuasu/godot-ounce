@@ -54,6 +54,22 @@
 #include <dlfcn.h>
 #endif
 
+#ifdef SWITCH2_ENABLED
+#include "platform/switch2/logging_config.h"
+#include <stdlib.h>
+#endif
+
+#ifdef SWITCH2_ENABLED
+extern "C" int coreclr_initialize(const char *exePath, const char *appDomainFriendlyName, int propertyCount, const char **propertyKeys, const char **propertyValues, void **hostHandle, unsigned int *domainId);
+extern "C" int coreclr_create_delegate(void *hostHandle, unsigned int domainId, const char *entryPointAssemblyName, const char *entryPointTypeName, const char *entryPointMethodName, void **delegate);
+extern "C" int coreclr_shutdown(void *hostHandle, unsigned int domainId);
+extern "C" void switch2_coreclr_set_trace(int enabled);
+extern "C" int switch2_redirect_managed_method(void *source, void *target);
+extern "C" int switch2_mark_startup_gate(void *source);
+static void *switch2_coreclr_handle = nullptr;
+static unsigned int switch2_domain_id = 0;
+#endif
+
 #ifndef TOOLS_ENABLED
 #ifdef ANDROID_ENABLED
 #include "../thirdparty/mono_delegates.h"
@@ -74,6 +90,21 @@ typedef int(CORECLR_DELEGATE_CALLTYPE *coreclr_initialize_fn)(const char *exePat
 
 coreclr_create_delegate_fn coreclr_create_delegate = nullptr;
 coreclr_initialize_fn coreclr_initialize = nullptr;
+
+#ifdef SWITCH2_ENABLED
+#define SWITCH2_WORKING_DIRECTORY "sdmc:/switch/sts2"
+#include "../../../../../runtime/switch2/system_native_shim.h"
+
+void *switch2_pinvoke_override(const char *library_name, const char *entrypoint_name) {
+	if (strcmp(entrypoint_name, "Switch2_PatchManagedMethod") == 0) {
+		return (void *)switch2_redirect_managed_method;
+	}
+	if (strcmp(entrypoint_name, "Switch2_MarkStartupGate") == 0) {
+		return (void *)switch2_mark_startup_gate;
+	}
+	return switch2_system_native_resolve(library_name, entrypoint_name);
+}
+#endif
 
 #ifdef ANDROID_ENABLED
 mono_install_assembly_preload_hook_fn mono_install_assembly_preload_hook = nullptr;
@@ -256,6 +287,9 @@ String find_coreclr() {
 #endif
 
 bool load_hostfxr(void *&r_hostfxr_dll_handle) {
+#ifdef SWITCH2_ENABLED
+	return false;
+#else
 	String hostfxr_path = find_hostfxr();
 
 	if (hostfxr_path.is_empty()) {
@@ -293,10 +327,16 @@ bool load_hostfxr(void *&r_hostfxr_dll_handle) {
 	return (hostfxr_initialize_for_runtime_config &&
 			hostfxr_get_runtime_delegate &&
 			hostfxr_close);
+#endif
 }
 
 #ifndef TOOLS_ENABLED
 bool load_coreclr(void *&r_coreclr_dll_handle) {
+#ifdef SWITCH2_ENABLED
+	coreclr_initialize = ::coreclr_initialize;
+	coreclr_create_delegate = ::coreclr_create_delegate;
+	return true;
+#else
 	String coreclr_path = find_coreclr();
 
 	bool is_monovm = false;
@@ -355,6 +395,7 @@ bool load_coreclr(void *&r_coreclr_dll_handle) {
 
 	return (coreclr_initialize &&
 			coreclr_create_delegate);
+#endif
 }
 #endif
 
@@ -587,18 +628,102 @@ godot_plugins_initialize_fn initialize_coreclr_and_godot_plugins(bool &r_runtime
 
 	void *coreclr_handle = nullptr;
 	unsigned int domain_id = 0;
-	int rc = coreclr_initialize(nullptr, nullptr, 0, nullptr, nullptr, &coreclr_handle, &domain_id);
+	int rc = 0;
+
+#ifdef SWITCH2_ENABLED
+	setenv("DOTNET_PROCESSOR_COUNT", "4", 1);
+	setenv("DOTNET_DefaultStackSize", "180000", 1);
+	setenv("TZ", "", 1);
+	setenv("DOTNET_TieredCompilation", "0", 1);
+	setenv("DOTNET_JitMinOpts", "1", 1);
+	setenv("DOTNET_EnableHWIntrinsic", "1", 1);
+	setenv("DOTNET_ReadyToRun", "0", 1);
+	setenv("DOTNET_EnableWriteXorExecute", "1", 1);
+	setenv("DOTNET_gcConcurrent", "0", 1);
+	setenv("DOTNET_gcConservative", "1", 1);
+
+	const String api_dir = GodotSharpDirs::get_api_assemblies_dir();
+	const String main_assembly_path = api_dir.path_join(assembly_name + ".dll");
+	Ref<DirAccess> dir = DirAccess::open(api_dir);
+	ERR_FAIL_COND_V_MSG(dir.is_null(), nullptr, ".NET: Failed to open the managed assemblies directory.");
+	ERR_FAIL_COND_V_MSG(dir->list_dir_begin() != OK, nullptr, ".NET: Failed to enumerate the managed assemblies directory.");
+	String trusted_assemblies;
+	int assembly_count = 0;
+	String file_name = dir->get_next();
+	while (!file_name.is_empty()) {
+		if (!dir->current_is_dir() && file_name.ends_with(".dll")) {
+			if (!trusted_assemblies.is_empty()) {
+				trusted_assemblies += ":";
+			}
+			trusted_assemblies += api_dir.path_join(file_name);
+			assembly_count++;
+		}
+		file_name = dir->get_next();
+	}
+	dir->list_dir_end();
+	ERR_FAIL_COND_V_MSG(assembly_count == 0, nullptr, ".NET: No managed assemblies found.");
+	print_verbose(vformat(".NET: Using %d trusted platform assemblies from %s", assembly_count, api_dir));
+
+	CharString trusted_assemblies_utf8 = trusted_assemblies.utf8();
+	CharString api_dir_utf8 = api_dir.utf8();
+	CharString main_assembly_utf8 = main_assembly_path.utf8();
+	setenv("DOTNET_HOST_PATH", main_assembly_utf8.get_data(), 1);
+	char override_address[32];
+	snprintf(override_address, sizeof(override_address), "%p", (void *)switch2_pinvoke_override);
+	const char *property_keys[] = {
+		"TRUSTED_PLATFORM_ASSEMBLIES",
+		"APP_PATHS",
+		"APP_CONTEXT_BASE_DIRECTORY",
+		"PLATFORM_RESOURCE_ROOTS",
+		"NATIVE_DLL_SEARCH_DIRECTORIES",
+		"PINVOKE_OVERRIDE",
+		"System.Globalization.Invariant",
+		"Switch.System.Reflection.ForceInterpretedInvoke",
+		"System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported",
+	};
+	const char *property_values[] = {
+		trusted_assemblies_utf8.get_data(),
+		api_dir_utf8.get_data(),
+		api_dir_utf8.get_data(),
+		api_dir_utf8.get_data(),
+		api_dir_utf8.get_data(),
+		override_address,
+		"false",
+		"true",
+		"false",
+	};
+	rc = coreclr_initialize(main_assembly_utf8.get_data(), "STS2", 9,
+			property_keys, property_values, &switch2_coreclr_handle, &switch2_domain_id);
+	coreclr_handle = switch2_coreclr_handle;
+	domain_id = switch2_domain_id;
+#else
+	rc = coreclr_initialize(nullptr, nullptr, 0, nullptr, nullptr, &coreclr_handle, &domain_id);
+#endif
 	ERR_FAIL_COND_V_MSG(rc != 0, nullptr, ".NET: Failed to initialize CoreCLR.");
 
 	r_runtime_initialized = true;
 
 	print_verbose(".NET: CoreCLR initialized");
+#ifdef SWITCH2_ENABLED
+	switch2_coreclr_set_trace(0);
+	if (FileAccess::exists(api_dir.path_join("Switch2Compat.dll"))) {
+		void *compat_initialize = nullptr;
+		rc = coreclr_create_delegate(coreclr_handle, domain_id,
+				"Switch2Compat", "Switch2Compat.Bootstrap", "Initialize", &compat_initialize);
+		ERR_FAIL_COND_V_MSG(rc != 0 || compat_initialize == nullptr, nullptr, ".NET: Failed to create the Switch2 compatibility delegate.");
+		int compat_result = reinterpret_cast<int (*)()>(compat_initialize)();
+		ERR_FAIL_COND_V_MSG(compat_result != 0, nullptr, ".NET: Switch2 compatibility initialization failed.");
+	}
+#endif
 
-	coreclr_create_delegate(coreclr_handle, domain_id,
+	switch2_coreclr_set_trace(switch2_logging_enabled() ? 1 : 0);
+	rc = coreclr_create_delegate(coreclr_handle, domain_id,
 			assembly_name.utf8().get_data(),
 			"GodotPlugins.Game.Main",
 			"InitializeFromGameProject",
 			(void **)&godot_plugins_initialize);
+	switch2_coreclr_set_trace(0);
+	ERR_FAIL_COND_V_MSG(rc != 0, nullptr, ".NET: Failed to create the GodotPlugins initialization delegate.");
 	ERR_FAIL_NULL_V_MSG(godot_plugins_initialize, nullptr, ".NET: Failed to get GodotPlugins initialization function pointer");
 
 	return godot_plugins_initialize;
@@ -612,7 +737,11 @@ bool GDMono::should_initialize() {
 	// The editor always needs to initialize the .NET module for now.
 	return true;
 #else
+#ifdef SWITCH2_ENABLED
+	return true;
+#else
 	return OS::get_singleton()->has_feature("dotnet");
+#endif
 #endif
 }
 
@@ -818,6 +947,14 @@ GDMono::GDMono() {
 
 GDMono::~GDMono() {
 	finalizing_scripts_domain = true;
+
+#ifdef SWITCH2_ENABLED
+	if (switch2_coreclr_handle) {
+		::coreclr_shutdown(switch2_coreclr_handle, switch2_domain_id);
+		switch2_coreclr_handle = nullptr;
+		switch2_domain_id = 0;
+	}
+#endif
 
 	if (hostfxr_dll_handle) {
 		OS::get_singleton()->close_dynamic_library(hostfxr_dll_handle);

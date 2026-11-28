@@ -27,6 +27,7 @@
 #include "mesh_fixes.h"
 #include "parallel.h"
 #include "shared.h"
+#undef _S
 #include "svd.h"
 
 namespace {

@@ -91,6 +91,13 @@ _ALWAYS_INLINE_ static void _cpu_pause() {
 
 static_assert(std::atomic_bool::is_always_lock_free);
 
+#ifdef SWITCH2_ENABLED
+// Horizon schedules strictly by priority per core, and the engine thread runs above the
+// worker, finalizer and thread-pool threads. Spinning without yielding can then keep a
+// lower-priority lock holder on the same core from running until the kernel migrates it.
+extern "C" void switch2_spin_lock_backoff();
+#endif
+
 class SpinLock {
 	union {
 		mutable std::atomic<bool> locked = ATOMIC_VAR_INIT(false);
@@ -104,9 +111,20 @@ public:
 			if (locked.compare_exchange_weak(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
 				break;
 			}
+#ifdef SWITCH2_ENABLED
+			uint32_t spins = 0;
+			do {
+				if (++spins < 64) {
+					_cpu_pause();
+				} else {
+					switch2_spin_lock_backoff();
+				}
+			} while (locked.load(std::memory_order_relaxed));
+#else
 			do {
 				_cpu_pause();
 			} while (locked.load(std::memory_order_relaxed));
+#endif
 		}
 	}
 
