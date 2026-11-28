@@ -176,11 +176,13 @@ static int engine_main(int argc, char *argv[]) {
     OS_Switch os;
     os.set_executable_path(argv[0]);
 
-    char **engine_argv = static_cast<char **>(malloc(sizeof(char *) * (argc + 3)));
+    char **engine_argv = static_cast<char **>(malloc(sizeof(char *) * (argc + 5)));
     engine_argv[0] = argv[0];
     int engine_argc = 1;
     if (switch2_logging_enabled())
         engine_argv[engine_argc++] = const_cast<char *>("--verbose");
+    engine_argv[engine_argc++] = const_cast<char *>("--main-pack");
+    engine_argv[engine_argc++] = const_cast<char *>("sdmc:/switch/sts2/Slay the Spire 2.pck");
     engine_argv[engine_argc++] = const_cast<char *>("--force-steam=off");
     for (int i = 1; i < argc; i++)
         engine_argv[engine_argc++] = argv[i];

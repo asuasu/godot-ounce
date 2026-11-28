@@ -21,17 +21,17 @@ files = [
     "#drivers/audren/audio_driver_audren.cpp",
 ]
 
-program = env.add_program("#bin/godot-switch2", files)
+program = env.add_program("#bin/STS2", files)
 version_string = "{}.{}.{}-{}".format(version.major, version.minor, version.patch, version.status)
 icon = os.path.join(os.environ.get("STS2_ROOT", "/work"), "assets", "sts2-icon.jpg")
 nacp = env.Command(
-    "#bin/godot-switch2.nacp",
+    "#bin/STS2.nacp",
     None,
     "nacptool --create 'STS2' 'Mega Crit' " + version_string + " $TARGET",
 )
 nro = env.Command(
-    "#bin/godot-switch2_" + env["target"] + ".nro",
+    "#bin/STS2.nro",
     program,
-    "elf2nro $SOURCE $TARGET --icon=" + icon + " --nacp=bin/godot-switch2.nacp",
+    "elf2nro $SOURCE $TARGET --icon=" + icon + " --nacp=bin/STS2.nacp",
 )
 env.Depends(nro, [nacp, icon])
