@@ -10,6 +10,7 @@
 #include "scene/main/window.h"
 
 void update_loading_boost();
+void update_pipeline_cache_save();
 
 OS_Switch::OS_Switch() {
     AudioDriverManager::add_driver(&driver_audren);
@@ -130,6 +131,7 @@ void OS_Switch::run() {
     uint64_t frame = 0;
     while (appletMainLoop()) {
         update_loading_boost();
+        update_pipeline_cache_save();
         if (tree) {
             Node *multiplayer_button = ObjectDB::get_instance<Node>(multiplayer_button_id);
             if (!multiplayer_button && (frame % 30) == 0) {

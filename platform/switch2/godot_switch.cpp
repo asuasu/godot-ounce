@@ -4,6 +4,7 @@
 #include "logging_config.h"
 #include "fault_raw.h"
 #include "core/io/logger.h"
+#include "servers/rendering/rendering_device.h"
 
 #include <malloc.h>
 #include <fcntl.h>
@@ -52,6 +53,39 @@ extern "C" void switch2_spin_lock_backoff() {
     svcSleepThread(YieldType_ToAnyThread);
 }
 
+// PSO cache saves wait for a safe point (see RenderingDevice::switch2_save_pipeline_cache).
+// Any thread may ask for one; the main loop performs it.
+static std::atomic<const char *> pipeline_cache_save_reason{nullptr};
+static bool was_in_focus = true;
+
+static void request_pipeline_cache_save(const char *reason) {
+    pipeline_cache_save_reason.store(reason, std::memory_order_relaxed);
+}
+
+// Called by Switch2Compat (P/Invoke) when the static pipeline warm-up has finished.
+extern "C" void switch2_request_pipeline_cache_save() {
+    request_pipeline_cache_save("requested");
+}
+
+// Number of finished PSO cache saves, for Switch2Compat's pipeline stall log.
+extern "C" uint32_t switch2_pipeline_cache_saves() {
+    RenderingDevice *device = RenderingDevice::get_singleton();
+    return device ? device->switch2_get_pipeline_cache_saves() : 0;
+}
+
+// Main thread only (OS_Switch::run), between frames.
+void update_pipeline_cache_save() {
+    const bool in_focus = appletGetFocusState() == AppletFocusState_InFocus;
+    if (was_in_focus && !in_focus)
+        request_pipeline_cache_save("focus-lost");
+    was_in_focus = in_focus;
+
+    const char *reason = pipeline_cache_save_reason.exchange(nullptr, std::memory_order_relaxed);
+    RenderingDevice *device = RenderingDevice::get_singleton();
+    if (reason && device)
+        device->switch2_save_pipeline_cache(reason);
+}
+
 // Main thread only (OS_Switch::run): applet calls and loading_boost_mode stay on one thread.
 void update_loading_boost() {
     int desired = loading_sessions.load(std::memory_order_relaxed) > 0 ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal;
@@ -88,6 +122,7 @@ public:
             int sessions = loading_sessions.load(std::memory_order_relaxed);
             while (sessions > 0 && !loading_sessions.compare_exchange_weak(sessions, sessions - 1, std::memory_order_relaxed)) {
             }
+            request_pipeline_cache_save("loading-done");
         }
         if (strstr(buffer, "[INFO] Preloading 'Common' Complete:") != nullptr) {
             loading_mark_common_complete();

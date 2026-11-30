@@ -1162,8 +1162,20 @@ private:
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 
 	Vector<uint8_t> _load_pipeline_cache();
-	void _update_pipeline_cache(bool p_closing = false);
+	void _update_pipeline_cache(bool p_closing = false, bool p_any_growth = false);
 	static void _save_pipeline_cache(void *p_data);
+#ifdef SWITCH2_ENABLED
+	SafeNumeric<uint32_t> switch2_pipeline_cache_saves;
+
+public:
+	// Switch 2 never saves the PSO cache while a pipeline is being created (that is mid-gameplay).
+	// The platform calls this at safe points instead: loading done, focus lost, warm-up done.
+	// It saves in the background if the cache grew. Main thread only.
+	void switch2_save_pipeline_cache(const char *p_reason);
+	uint32_t switch2_get_pipeline_cache_saves() const { return switch2_pipeline_cache_saves.get(); }
+
+private:
+#endif
 
 	struct ComputePipeline {
 		RID shader;

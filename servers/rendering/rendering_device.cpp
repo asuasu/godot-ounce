@@ -4105,9 +4105,11 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 			p_specialization_constants);
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
+#ifndef SWITCH2_ENABLED
 	if (pipeline_cache_enabled) {
 		_update_pipeline_cache();
 	}
+#endif
 
 	pipeline.shader = p_shader;
 	pipeline.shader_driver_id = shader->driver_id;
@@ -4193,9 +4195,11 @@ RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<Pipeline
 	pipeline.driver_id = driver->compute_pipeline_create(shader->driver_id, p_specialization_constants);
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
+#ifndef SWITCH2_ENABLED
 	if (pipeline_cache_enabled) {
 		_update_pipeline_cache();
 	}
+#endif
 
 	pipeline.shader = p_shader;
 	pipeline.shader_driver_id = shader->driver_id;
@@ -6900,6 +6904,16 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	DirAccess::make_dir_recursive_absolute(pipeline_cache_file_path.get_base_dir());
 
+#ifdef SWITCH2_ENABLED
+	// A save that was closed between removing the old file and renaming the new one leaves only
+	// the complete temporary file. The header hash still rejects a damaged one.
+	const String temp_path = pipeline_cache_file_path + ".tmp";
+	if (!FileAccess::exists(pipeline_cache_file_path) && FileAccess::exists(temp_path)) {
+		Ref<DirAccess> dir = DirAccess::create(DirAccess::ACCESS_USERDATA);
+		dir->rename(temp_path, pipeline_cache_file_path);
+	}
+#endif
+
 	if (FileAccess::exists(pipeline_cache_file_path)) {
 		Error file_error;
 		Vector<uint8_t> file_data = FileAccess::get_file_as_bytes(pipeline_cache_file_path, &file_error);
@@ -6909,7 +6923,7 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	}
 }
 
-void RenderingDevice::_update_pipeline_cache(bool p_closing) {
+void RenderingDevice::_update_pipeline_cache(bool p_closing, bool p_any_growth) {
 	_THREAD_SAFE_METHOD_
 
 	{
@@ -6935,7 +6949,7 @@ void RenderingDevice::_update_pipeline_cache(bool p_closing) {
 		if (p_closing) {
 			must_save = difference > 0;
 		} else {
-			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
+			float save_interval = p_any_growth ? 0.0f : (float)GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
 			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
 		}
 
@@ -6956,20 +6970,71 @@ void RenderingDevice::_update_pipeline_cache(bool p_closing) {
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
+#ifdef SWITCH2_ENABLED
+	// The RD lock would stall the render thread for the whole copy and hash of the blob (tens
+	// of MiB). The driver's pipeline cache is internally synchronized, and the driver's save
+	// buffer is only touched here and in _update_pipeline_cache, which does not run while a save
+	// task is pending.
+	const uint64_t start = OS::get_singleton()->get_ticks_usec();
+	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+	const uint64_t serialized = OS::get_singleton()->get_ticks_usec();
+#else
 	self->_thread_safe_.lock();
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
 	self->_thread_safe_.unlock();
+#endif
 
 	if (cache_blob.is_empty()) {
 		return;
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
+#ifdef SWITCH2_ENABLED
+	// Write a temporary file and swap it in, so a process closed mid-write keeps the previous cache.
+	const String temp_path = self->pipeline_cache_file_path + ".tmp";
+	bool written = false;
+	{
+		Ref<FileAccess> f = FileAccess::open(temp_path, FileAccess::WRITE, nullptr);
+		if (f.is_valid()) {
+			f->store_buffer(cache_blob);
+			written = f->get_error() == OK;
+		}
+	}
+	if (written) {
+		Ref<DirAccess> dir = DirAccess::create(DirAccess::ACCESS_USERDATA);
+		if (dir->file_exists(self->pipeline_cache_file_path)) {
+			dir->remove(self->pipeline_cache_file_path);
+		}
+		written = dir->rename(temp_path, self->pipeline_cache_file_path) == OK;
+	}
+	self->switch2_pipeline_cache_saves.increment();
+	print_line(vformat("STS2 PSO: saved %.1f MiB serialize=%d ms total=%d ms%s", cache_blob.size() / (1024.0f * 1024.0f),
+			(int)((serialized - start) / 1000), (int)((OS::get_singleton()->get_ticks_usec() - start) / 1000),
+			written ? "" : " (write failed)"));
+#else
 	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
 	if (f.is_valid()) {
 		f->store_buffer(cache_blob);
 	}
+#endif
 }
+
+#ifdef SWITCH2_ENABLED
+void RenderingDevice::switch2_save_pipeline_cache(const char *p_reason) {
+	if (!pipeline_cache_enabled) {
+		return;
+	}
+	const size_t previous_size = pipeline_cache_size;
+	const uint64_t start = OS::get_singleton()->get_ticks_usec();
+	// Starts a background save when the cache grew by any amount; the chunk-size setting only
+	// applies to saves during pipeline creation, which Switch 2 does not do.
+	_update_pipeline_cache(false, true);
+	if (pipeline_cache_size != previous_size) {
+		print_line(vformat("STS2 PSO: save started reason=%s size=%.1f MiB query=%d us", p_reason,
+				pipeline_cache_size / (1024.0f * 1024.0f), (int)(OS::get_singleton()->get_ticks_usec() - start)));
+	}
+}
+#endif
 
 template <typename T>
 void RenderingDevice::_free_rids(T &p_owner, const char *p_type) {

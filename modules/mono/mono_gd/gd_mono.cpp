@@ -95,7 +95,32 @@ coreclr_initialize_fn coreclr_initialize = nullptr;
 #define SWITCH2_WORKING_DIRECTORY "sdmc:/switch/sts2"
 #include "../../../../../runtime/switch2/system_native_shim.h"
 
+extern "C" void switch2_request_pipeline_cache_save();
+extern "C" uint32_t switch2_pipeline_cache_saves();
+extern "C" int switch2_jit_stats(uint64_t *out, int count);
+extern "C" int switch2_jit_split(uint64_t *out, int count);
+extern "C" int switch2_jit_ee_apis(uint64_t *calls, uint64_t *ticks, int count);
+extern "C" const char *switch2_jit_ee_api_name(int index);
+
 void *switch2_pinvoke_override(const char *library_name, const char *entrypoint_name) {
+	if (strcmp(entrypoint_name, "Switch2_RequestPipelineCacheSave") == 0) {
+		return (void *)switch2_request_pipeline_cache_save;
+	}
+	if (strcmp(entrypoint_name, "Switch2_PipelineCacheSaves") == 0) {
+		return (void *)switch2_pipeline_cache_saves;
+	}
+	if (strcmp(entrypoint_name, "Switch2_JitStats") == 0) {
+		return (void *)switch2_jit_stats;
+	}
+	if (strcmp(entrypoint_name, "Switch2_JitSplit") == 0) {
+		return (void *)switch2_jit_split;
+	}
+	if (strcmp(entrypoint_name, "Switch2_JitEeApis") == 0) {
+		return (void *)switch2_jit_ee_apis;
+	}
+	if (strcmp(entrypoint_name, "Switch2_JitEeApiName") == 0) {
+		return (void *)switch2_jit_ee_api_name;
+	}
 	if (strcmp(entrypoint_name, "Switch2_PatchManagedMethod") == 0) {
 		return (void *)switch2_redirect_managed_method;
 	}
@@ -634,8 +659,16 @@ godot_plugins_initialize_fn initialize_coreclr_and_godot_plugins(bool &r_runtime
 	setenv("DOTNET_PROCESSOR_COUNT", "4", 1);
 	setenv("DOTNET_DefaultStackSize", "180000", 1);
 	setenv("TZ", "", 1);
-	setenv("DOTNET_TieredCompilation", "0", 1);
-	setenv("DOTNET_JitMinOpts", "1", 1);
+	// Tiered compilation: the first call of a method gets a quick, unoptimized (tier 0)
+	// compile; methods called often are recompiled optimized (tier 1) on a background thread.
+	// Before this, tiering was off and every method was compiled fully optimized on the
+	// calling thread. (A DOTNET_JitMinOpts=1 here never took effect: the runtime's key is
+	// JITMinOpts and PAL environment lookups are case-sensitive.) Methods with loops are
+	// still compiled optimized directly (TC_QuickJitForLoops=0), so on-stack replacement,
+	// which this port has not exercised, stays unused; tiered PGO instrumentation is off.
+	setenv("DOTNET_TieredCompilation", "1", 1);
+	setenv("DOTNET_TC_QuickJitForLoops", "0", 1);
+	setenv("DOTNET_TieredPGO", "0", 1);
 	setenv("DOTNET_EnableHWIntrinsic", "1", 1);
 	setenv("DOTNET_ReadyToRun", "0", 1);
 	setenv("DOTNET_EnableWriteXorExecute", "1", 1);
