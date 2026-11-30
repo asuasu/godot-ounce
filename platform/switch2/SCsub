@@ -16,6 +16,7 @@ files = [
     "logging_config.cpp",
     "fault_entry.s",
     "fault_raw.cpp",
+    "crash_trail.c",
     "static_extensions.cpp",
     "fmod_compat.cpp",
     "#drivers/audren/audio_driver_audren.cpp",

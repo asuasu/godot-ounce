@@ -1702,6 +1702,9 @@ Variant CSharpInstance::callp(const StringName &p_method, const Variant **p_args
 	ERR_FAIL_COND_V(script.is_null(), Variant());
 
 	Variant ret;
+#ifdef SWITCH2_ENABLED
+	GDMonoCache::switch2_cs_pending_class = &script->type_info.class_name;
+#endif
 	GDMonoCache::managed_callbacks.CSharpInstanceBridge_Call(
 			gchandle.get_intptr(), &p_method, p_args, p_argcount, &r_error, &ret);
 
@@ -1962,6 +1965,9 @@ void CSharpInstance::_call_notification(int p_notification, bool p_reversed) {
 
 	Variant ret;
 	Callable::CallError call_error;
+#ifdef SWITCH2_ENABLED
+	GDMonoCache::switch2_cs_pending_class = script.is_valid() ? &script->type_info.class_name : nullptr;
+#endif
 	GDMonoCache::managed_callbacks.CSharpInstanceBridge_Call(
 			gchandle.get_intptr(), &SNAME("_notification"), args, 1, &call_error, &ret);
 }

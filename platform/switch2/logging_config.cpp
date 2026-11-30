@@ -20,19 +20,23 @@ static char *trim(char *text) {
     return text;
 }
 
-void switch2_load_logging_config() {
-    logging_enabled = false;
+// Reads override.cfg into buffer; false when it is missing or empty.
+static bool read_override(char *buffer, size_t size) {
     int fd = open("sdmc:/switch/sts2/override.cfg", O_RDONLY);
     if (fd < 0)
-        return;
-    char buffer[4096];
-    ssize_t length = read(fd, buffer, sizeof(buffer) - 1);
+        return false;
+    ssize_t length = read(fd, buffer, size - 1);
     close(fd);
     if (length <= 0)
-        return;
+        return false;
     buffer[length] = 0;
+    return true;
+}
 
-    bool logging_section = false;
+// The value of key in [section] (trimmed, in buffer), or nullptr.
+static char *find_value(char *buffer, const char *section, const char *key) {
+    const size_t key_length = strlen(key);
+    bool in_section = false;
     char *line = buffer;
     while (line) {
         char *next = strchr(line, '\n');
@@ -40,14 +44,33 @@ void switch2_load_logging_config() {
             *next = 0;
         char *text = trim(line);
         if (*text == '[') {
-            logging_section = strcmp(text, "[logging]") == 0;
-        } else if (logging_section && strncmp(text, "enabled", 7) == 0) {
-            char *equals = strchr(text, '=');
-            if (equals) {
-                char *value = trim(equals + 1);
-                logging_enabled = strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0;
-            }
+            char *close = strchr(text, ']');
+            in_section = close && (size_t)(close - text - 1) == strlen(section) &&
+                         strncmp(text + 1, section, close - text - 1) == 0;
+        } else if (in_section && strncmp(text, key, key_length) == 0) {
+            char *rest = trim(text + key_length);
+            if (*rest == '=')
+                return trim(rest + 1);
         }
         line = next ? next + 1 : nullptr;
     }
+    return nullptr;
+}
+
+bool switch2_config_flag(const char *section, const char *key, bool fallback) {
+    char buffer[8192];
+    if (!read_override(buffer, sizeof(buffer)))
+        return fallback;
+    const char *value = find_value(buffer, section, key);
+    if (!value)
+        return fallback;
+    if (strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0)
+        return true;
+    if (strcmp(value, "0") == 0 || strcasecmp(value, "false") == 0)
+        return false;
+    return fallback;
+}
+
+void switch2_load_logging_config() {
+    logging_enabled = switch2_config_flag("logging", "enabled", false);
 }

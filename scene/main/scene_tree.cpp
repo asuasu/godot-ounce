@@ -1597,16 +1597,39 @@ void SceneTree::get_nodes_in_group(const StringName &p_group, List<Node *> *p_li
 	}
 }
 
+#ifdef SWITCH2_ENABLED
+namespace GDMonoCache {
+void switch2_delete_flush_begin();
+void switch2_delete_flush_end(uint64_t p_objects);
+} // namespace GDMonoCache
+#endif
+
 void SceneTree::_flush_delete_queue() {
 	_THREAD_SAFE_METHOD_
 
+#ifdef SWITCH2_ENABLED
+	// Timed for the pipeline stall log: freeing a big subtree (a card grid) is a visible stall.
+	const bool timed = delete_queue.size() > 0;
+	uint64_t objects = 0;
+	if (timed) {
+		GDMonoCache::switch2_delete_flush_begin();
+	}
+#endif
 	while (delete_queue.size()) {
 		Object *obj = ObjectDB::get_instance(delete_queue.front()->get());
 		if (obj) {
 			memdelete(obj);
+#ifdef SWITCH2_ENABLED
+			objects++;
+#endif
 		}
 		delete_queue.pop_front();
 	}
+#ifdef SWITCH2_ENABLED
+	if (timed) {
+		GDMonoCache::switch2_delete_flush_end(objects);
+	}
+#endif
 }
 
 void SceneTree::queue_delete(Object *p_object) {

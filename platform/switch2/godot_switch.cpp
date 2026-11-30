@@ -3,8 +3,11 @@
 #include "loading_screen.h"
 #include "logging_config.h"
 #include "fault_raw.h"
+#include "crash_trail.h"
 #include "core/io/logger.h"
 #include "servers/rendering/rendering_device.h"
+#include "scene/main/node.h"
+#include "modules/mono/managed_callable.h"
 
 #include <malloc.h>
 #include <fcntl.h>
@@ -51,6 +54,69 @@ void write_fault_status(const char *status) {
 // lower-priority lock holder on this core run instead of waiting for a migration.
 extern "C" void switch2_spin_lock_backoff() {
     svcSleepThread(YieldType_ToAnyThread);
+}
+
+// Signal disconnect for STS2's NodePool, called by Switch2Compat in place of the game's
+// NodePool<T>.DisconnectIncomingAndOutgoingSignals. That walks the pooled node and its children
+// and asks each for GetSignalList() (a Dictionary per inherited signal, about 30 for a Control,
+// converted to C#) and each signal's connection list, so returning a card holder (about 20 nodes)
+// took about 12 ms and closing the deck view about 0.5 s. This visits the same connections from
+// the native lists and applies the game's DisconnectSignal rules unchanged.
+static void switch2_disconnect_pool_connection(const Callable &p_callable, const Signal &p_signal) {
+	// The game sees each connection's callable converted to C# (godotsharp_callable_get_data_
+	// for_marshalling) and only ever disconnects standard callables and C# delegates. Any other
+	// custom callable reaches C# as an empty Callable (skipped), or for SignalAwaiterCallable and
+	// EventSignalCallable (pending awaits, C# events) as a rebuilt Callable(object, signal) that
+	// matches no connection. Those stay connected, so they are left alone here too: disconnecting
+	// them drops a pooled node's engine and C# event wiring before it is reused.
+	if (p_callable.is_custom() && p_callable.get_custom()->get_compare_equal_func() != ManagedCallable::compare_equal_func_ptr) {
+		return;
+	}
+	if (p_callable.is_null()) {
+		return;
+	}
+	Object *target = p_callable.get_object();
+	const StringName name = p_signal.get_name();
+	Node *node = Object::cast_to<Node>(target);
+	if (node && !node->is_inside_tree()) {
+		return;
+	}
+	Object *owner = p_signal.get_object();
+	if (!owner) {
+		return;
+	}
+	Node *owner_node = Object::cast_to<Node>(owner);
+	if (node && node->has_signal(name) && node->is_connected(name, p_callable)) {
+		node->disconnect(name, p_callable);
+	} else if (owner_node && owner_node->has_signal(name) && owner_node->is_connected(name, p_callable)) {
+		owner_node->disconnect(name, p_callable);
+	}
+}
+
+static int switch2_disconnect_pool_node(Node *p_node) {
+	int count = 0;
+	List<Object::Connection> outgoing;
+	p_node->get_all_signal_connections(&outgoing);
+	for (const Object::Connection &c : outgoing) {
+		switch2_disconnect_pool_connection(c.callable, c.signal);
+		count++;
+	}
+	List<Object::Connection> incoming;
+	p_node->get_signals_connected_to_this(&incoming);
+	for (const Object::Connection &c : incoming) {
+		switch2_disconnect_pool_connection(c.callable, c.signal);
+		count++;
+	}
+	for (int i = 0; i < p_node->get_child_count(false); i++) {
+		count += switch2_disconnect_pool_node(p_node->get_child(i, false));
+	}
+	return count;
+}
+
+// Main thread. Returns the number of connections visited, or -1 when p_object is not a Node.
+extern "C" int switch2_disconnect_pool_signals(void *p_object) {
+	Node *node = Object::cast_to<Node>(static_cast<Object *>(p_object));
+	return node ? switch2_disconnect_pool_node(node) : -1;
 }
 
 // PSO cache saves wait for a safe point (see RenderingDevice::switch2_save_pipeline_cache).
@@ -186,6 +252,9 @@ static int engine_main(int argc, char *argv[]) {
     }
     switch2_check_previous_crash();
     switch2_mark_running();
+    // The crash trail (memkeeper): off without the plugin, at no cost to the rest.
+    switch2_trail_open();
+    switch2_trail_note("engine start");
     loading_screen_start();
     // exception.log is kept whatever the logging setting: it is small, written only on a fault,
     // and is the only record of where a crash happened. switch2_check_previous_crash has
@@ -224,16 +293,19 @@ static int engine_main(int argc, char *argv[]) {
     engine_argv[engine_argc] = nullptr;
 
     const Error err = Main::setup(argv[0], engine_argc, &engine_argv[1]);
+    switch2_trail_note(err == OK ? "Main::setup done" : "Main::setup failed");
     appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
     if (err != OK) {
         loading_screen_stop();
         appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        switch2_trail_close();
         return err == ERR_HELP ? 0 : 1;
     }
 
     Switch2FileLogger *native_logger = memnew(Switch2FileLogger);
     os.add_logger(native_logger);
     if (Main::start() == EXIT_SUCCESS) {
+        switch2_trail_note("Main::start done");
         loading_screen_stop();
         switch2_fault_loader();
         switch2_fault_probe();
@@ -243,6 +315,7 @@ static int engine_main(int argc, char *argv[]) {
         os.set_exit_code(EXIT_FAILURE);
     }
 
+    switch2_trail_note("run loop ended");
     Main::cleanup();
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     remove("sdmc:/switch/sts2/running");
@@ -251,6 +324,7 @@ static int engine_main(int argc, char *argv[]) {
         lifecycle_fd = -1;
     }
     write_status("sdmc:/switch/sts2/lifecycle.log", "clean-exit\n");
+    switch2_trail_close();
     if (exception_fd >= 0) {
         close(exception_fd);
         exception_fd = -1;
@@ -288,5 +362,19 @@ int main(int argc, char *argv[]) {
     threadWaitForExit(&thread);
     threadClose(&thread);
     free(stack);
+
+    // End the process instead of returning to hbmenu. The runtime leaves threads behind that the
+    // game cannot end (finalizer, timer, thread pool), and hbloader parks them: paused for good,
+    // but still queued in the kernel on the locks and condition variables they waited on. Started
+    // again in the same process, the game is the same binary with the same allocations, and a
+    // relaunch hung in its first GC every time (PORT_PLAN.md). Ending the process here, as
+    // hbloader itself does when it cannot park a program's threads, returns to HOME; the next
+    // launch gets a fresh process. Everything the game owns is already cleaned up (engine,
+    // runtime, crash trail released, running marker removed); the kernel closes the rest.
+    // `[compat] exit_to_home=false` in override.cfg returns to hbmenu in this process.
+    if (switch2_config_flag("compat", "exit_to_home", true)) {
+        fflush(nullptr);
+        svcExitProcess();
+    }
     return engine_result;
 }

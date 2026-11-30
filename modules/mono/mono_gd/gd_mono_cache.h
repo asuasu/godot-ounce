@@ -149,6 +149,13 @@ struct ManagedCallbacks {
 };
 
 extern ManagedCallbacks managed_callbacks;
+#ifdef SWITCH2_ENABLED
+// Class name of the script whose method CSharpInstance is about to call, for profiling.
+extern const String *switch2_cs_pending_class;
+void switch2_wrap_managed_callbacks();
+void switch2_delete_flush_begin();
+void switch2_delete_flush_end(uint64_t p_objects);
+#endif
 extern bool godot_api_cache_updated;
 
 void update_godot_api_cache(const ManagedCallbacks &p_managed_callbacks);

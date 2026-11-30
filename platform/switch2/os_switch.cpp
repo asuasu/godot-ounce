@@ -1,4 +1,5 @@
 #include "os_switch.h"
+#include "crash_trail.h"
 #include "static_extensions.h"
 #include "loading_screen.h"
 
@@ -130,6 +131,7 @@ void OS_Switch::run() {
     ObjectID multiplayer_button_id;
     uint64_t frame = 0;
     while (appletMainLoop()) {
+        switch2_trail_frame();
         update_loading_boost();
         update_pipeline_cache_save();
         if (tree) {

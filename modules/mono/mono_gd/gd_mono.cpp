@@ -99,8 +99,16 @@ extern "C" void switch2_request_pipeline_cache_save();
 extern "C" uint32_t switch2_pipeline_cache_saves();
 extern "C" int switch2_jit_stats(uint64_t *out, int count);
 extern "C" int switch2_jit_split(uint64_t *out, int count);
-extern "C" int switch2_jit_ee_apis(uint64_t *calls, uint64_t *ticks, int count);
-extern "C" const char *switch2_jit_ee_api_name(int index);
+extern "C" int switch2_cs_stats(uint64_t *out, int count);
+extern "C" int switch2_cs_frame_top(char *buf, int len, int max_entries);
+extern "C" void switch2_cs_frame_mark();
+extern "C" void switch2_cs_set_describer(void *p_describer, uint64_t p_slow_usec);
+extern "C" void switch2_cs_note(const char *p_name, uint64_t p_usec);
+extern "C" void switch2_jit_record(int enable);
+extern "C" int switch2_jit_take(uint64_t *out, int max, uint32_t *dropped);
+extern "C" int switch2_disconnect_pool_signals(void *p_object);
+extern "C" void switch2_trail_set_namer(void *p_namer);
+#include "platform/switch2/crash_trail.h"
 
 void *switch2_pinvoke_override(const char *library_name, const char *entrypoint_name) {
 	if (strcmp(entrypoint_name, "Switch2_RequestPipelineCacheSave") == 0) {
@@ -115,11 +123,47 @@ void *switch2_pinvoke_override(const char *library_name, const char *entrypoint_
 	if (strcmp(entrypoint_name, "Switch2_JitSplit") == 0) {
 		return (void *)switch2_jit_split;
 	}
-	if (strcmp(entrypoint_name, "Switch2_JitEeApis") == 0) {
-		return (void *)switch2_jit_ee_apis;
+	if (strcmp(entrypoint_name, "Switch2_CsStats") == 0) {
+		return (void *)switch2_cs_stats;
 	}
-	if (strcmp(entrypoint_name, "Switch2_JitEeApiName") == 0) {
-		return (void *)switch2_jit_ee_api_name;
+	if (strcmp(entrypoint_name, "Switch2_CsFrameTop") == 0) {
+		return (void *)switch2_cs_frame_top;
+	}
+	if (strcmp(entrypoint_name, "Switch2_CsFrameMark") == 0) {
+		return (void *)switch2_cs_frame_mark;
+	}
+	if (strcmp(entrypoint_name, "Switch2_CsSetDescriber") == 0) {
+		return (void *)switch2_cs_set_describer;
+	}
+	if (strcmp(entrypoint_name, "Switch2_CsNote") == 0) {
+		return (void *)switch2_cs_note;
+	}
+	if (strcmp(entrypoint_name, "Switch2_JitRecord") == 0) {
+		return (void *)switch2_jit_record;
+	}
+	if (strcmp(entrypoint_name, "Switch2_JitTake") == 0) {
+		return (void *)switch2_jit_take;
+	}
+	if (strcmp(entrypoint_name, "Switch2_TrailActive") == 0) {
+		return (void *)switch2_trail_active;
+	}
+	if (strcmp(entrypoint_name, "Switch2_TrailIntern") == 0) {
+		return (void *)switch2_trail_intern;
+	}
+	if (strcmp(entrypoint_name, "Switch2_TrailEnter") == 0) {
+		return (void *)switch2_trail_enter;
+	}
+	if (strcmp(entrypoint_name, "Switch2_TrailLeave") == 0) {
+		return (void *)switch2_trail_leave;
+	}
+	if (strcmp(entrypoint_name, "Switch2_TrailNote") == 0) {
+		return (void *)switch2_trail_note;
+	}
+	if (strcmp(entrypoint_name, "Switch2_TrailSetNamer") == 0) {
+		return (void *)switch2_trail_set_namer;
+	}
+	if (strcmp(entrypoint_name, "Switch2_DisconnectPoolSignals") == 0) {
+		return (void *)switch2_disconnect_pool_signals;
 	}
 	if (strcmp(entrypoint_name, "Switch2_PatchManagedMethod") == 0) {
 		return (void *)switch2_redirect_managed_method;
@@ -674,6 +718,20 @@ godot_plugins_initialize_fn initialize_coreclr_and_godot_plugins(bool &r_runtime
 	setenv("DOTNET_EnableWriteXorExecute", "1", 1);
 	setenv("DOTNET_gcConcurrent", "0", 1);
 	setenv("DOTNET_gcConservative", "1", 1);
+	// Gen0 budget: 8 MiB (CLR config values are hex). The default, sized from the detected
+	// cache, collected about 45 times a minute (6-7 ms each). 256 MiB cut that to about once in
+	// five minutes, but each collection then paused 0.66-0.86 s. Switch2Compat also runs full
+	// collections at scene changes (TransitionGc).
+	setenv("DOTNET_GCgen0size", "800000", 1);
+	// Diagnostics: `[diagnostics] heap_verify=true` in override.cfg makes the GC check the
+	// whole managed heap before and after every collection and stop the process at the
+	// first bad reference (EEPolicy::HandleFatalError, recorded in the crash trail).
+	// Slow: every collection takes several times longer.
+	if (switch2_config_flag("diagnostics", "heap_verify", false)) {
+		setenv("DOTNET_HeapVerify", "1", 1);
+		switch2_trail_note("heap verify on");
+		fprintf(stderr, "STS2 RUNTIME: heap verification on\n");
+	}
 
 	const String api_dir = GodotSharpDirs::get_api_assemblies_dir();
 	const String main_assembly_path = api_dir.path_join(assembly_name + ".dll");
