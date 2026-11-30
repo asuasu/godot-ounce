@@ -236,6 +236,7 @@ static int engine_main(int argc, char *argv[]) {
     if (Main::start() == EXIT_SUCCESS) {
         loading_screen_stop();
         switch2_fault_loader();
+        switch2_fault_probe();
         os.run();
     } else {
         loading_screen_stop();

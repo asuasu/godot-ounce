@@ -274,6 +274,8 @@ void switch2_mark_running() {
     }
 }
 
+static void erpt_dump_attachments(Service *reports, Service *manager, u32 report, const u8 *report_id, FILE *index);
+
 void switch2_erpt_dump() {
     if (!switch2_logging_enabled())
         return;
@@ -303,6 +305,10 @@ void switch2_erpt_dump() {
         fclose(list_file);
     }
     const u32 count = *reinterpret_cast<const u32 *>(list);
+    FILE *index = fopen("sdmc:/switch/sts2/reports/index.txt", "w");
+    if (index) {
+        fprintf(index, "reports=%u\n", count);
+    }
     static u8 buffer[0x10000];
     for (u32 i = 0; i < count && i < 12; i++) {
         const u8 *info = list + 8 + i * 0x70;
@@ -318,6 +324,10 @@ void switch2_erpt_dump() {
         s64 length = 0;
         if (R_SUCCEEDED(rc))
             serviceDispatchOut(&report, 5, length);
+        if (index) {
+            fprintf(index, "report %02u type=%u size=%lld open=0x%x\n", i, *reinterpret_cast<const u32 *>(info),
+                    (long long)length, rc);
+        }
         if (R_SUCCEEDED(rc)) {
             char path[96];
             snprintf(path, sizeof(path), "sdmc:/switch/sts2/reports/%02u.bin", i);
@@ -339,7 +349,111 @@ void switch2_erpt_dump() {
             serviceDispatch(&report, 4);
         }
         serviceClose(&report);
+        erpt_dump_attachments(&reports, &manager, i, info + 4, index);
+    }
+    if (index) {
+        fclose(index);
     }
     serviceClose(&manager);
     serviceClose(&reports);
+}
+
+// Debugging aid: the console's crash dump (nxdmp) and syslog are error-report attachments,
+// not report fields. Dumps each attachment so a host tool (tools/erpt_decode.py) can tell
+// whether any of it is readable. IManager 5 GetAttachmentList and ISession 2 OpenAttachment
+// are the erpt:r commands from 5.0.0; the raw list is kept in case the layout differs.
+static void erpt_dump_attachments(Service *reports, Service *manager, u32 report, const u8 *report_id, FILE *index) {
+    static u8 list[0x1000];
+    memset(list, 0, sizeof(list));
+    struct {
+        u8 id[16];
+    } input;
+    memcpy(input.id, report_id, 16);
+    const Result list_rc = serviceDispatchIn(manager, 5, input,
+            .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+            .buffers = { { list, sizeof(list) } });
+    if (index) {
+        fprintf(index, "  attachment-list=0x%x\n", list_rc);
+    }
+    if (R_FAILED(list_rc)) {
+        return;
+    }
+    char path[96];
+    snprintf(path, sizeof(path), "sdmc:/switch/sts2/reports/%02u-attachments.bin", report);
+    FILE *raw = fopen(path, "wb");
+    if (raw) {
+        fwrite(list, 1, sizeof(list), raw);
+        fclose(raw);
+    }
+
+    // AttachmentList: u32 count, then AttachmentInfo[] of 0x48 bytes each: owner ReportId,
+    // AttachmentId, u32 flags, u32 size, char name[0x20].
+    const u32 count = *reinterpret_cast<const u32 *>(list);
+    static u8 buffer[0x10000];
+    for (u32 a = 0; a < count && a < 16 && 4 + (a + 1) * 0x48 <= sizeof(list); a++) {
+        const u8 *entry = list + 4 + a * 0x48;
+        u32 flags, size;
+        memcpy(&flags, entry + 32, 4);
+        memcpy(&size, entry + 36, 4);
+        char name[33] = {};
+        memcpy(name, entry + 40, 32);
+        for (char &c : name) {
+            if (c && (c < 0x20 || c > 0x7e || c == '/')) {
+                c = '_';
+            }
+        }
+        Service attachment;
+        Result rc = serviceDispatch(reports, 2, .out_num_objects = 1, .out_objects = &attachment);
+        if (R_FAILED(rc)) {
+            if (index) {
+                fprintf(index, "  attachment %u name=%s size=%u flags=0x%x open-session=0x%x\n", a, name, size, flags, rc);
+            }
+            break;
+        }
+        memcpy(input.id, entry + 16, 16);
+        rc = serviceDispatchIn(&attachment, 0, input);
+        s64 length = 0;
+        if (R_SUCCEEDED(rc)) {
+            serviceDispatchOut(&attachment, 5, length);
+        }
+        s64 done = 0;
+        if (R_SUCCEEDED(rc)) {
+            snprintf(path, sizeof(path), "sdmc:/switch/sts2/reports/%02u-%u-%s.bin", report, a, name);
+            FILE *out = fopen(path, "wb");
+            while (out && done < 0x400000) {
+                u32 received = 0;
+                const Result read_rc = serviceDispatchOut(&attachment, 1, received,
+                        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+                        .buffers = { { buffer, sizeof(buffer) } });
+                if (R_FAILED(read_rc) || !received) {
+                    break;
+                }
+                fwrite(buffer, 1, received, out);
+                done += received;
+            }
+            if (out) {
+                fclose(out);
+            }
+            serviceDispatch(&attachment, 4);
+        }
+        if (index) {
+            fprintf(index, "  attachment %u name=%s size=%u flags=0x%x open=0x%x length=%lld read=%lld\n",
+                    a, name, size, flags, rc, (long long)length, (long long)done);
+        }
+        serviceClose(&attachment);
+    }
+}
+
+// Debugging aid for the fault path: with sdmc:/switch/sts2/faultprobe present, the next launch
+// removes the marker and stores to address 0x10 once the engine has started. On retail firmware
+// the kernel does not deliver user exceptions, so the expected result is crash.log with
+// 2168-0002 on the following launch and an empty exception.log (see PORT_PLAN.md).
+void switch2_fault_probe() {
+    if (access("sdmc:/switch/sts2/faultprobe", F_OK) != 0) {
+        return;
+    }
+    unlink("sdmc:/switch/sts2/faultprobe");
+    write_fault_status("fault-probe\n");
+    volatile uintptr_t address = 0x10;
+    *reinterpret_cast<volatile u32 *>(address) = 0x53545332;
 }
